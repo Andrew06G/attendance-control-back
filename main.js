@@ -11,11 +11,22 @@ const SERIAL_PORT = process.env.SERIAL_PORT || '/dev/ttyACM0';
 const SERIAL_BAUD_RATE = Number(process.env.SERIAL_BAUD_RATE) || 9600;
 const app = express();
 
+/** UID leido del lector (hex). Rechaza texto arbitrario en la API. */
+const UID_HEX_API = /^[A-Fa-f0-9]{4,64}$/;
+/** Documento solo digitos (cédula / identificación numérica), 5 a 12 digitos. */
+const DOCUMENTO_SOLO_DIGITOS = /^\d{5,12}$/;
+
+/** Evita doble registro de asistencia por rebotes del lector (ms). */
+const DEBOUNCE_LECTURA_MS = 1350;
+
 let ultimoUidEscaneado = null;
 let ultimoUidEscaneadoAt = null;
 let modoRfid = 'asistencia';
 let modoActivadoAt = null;
 let columnasUsuarios = { id: false, documento: false };
+let columnasAsistencias = { nombreRegistro: false };
+/** Ultimo resultado de intento de asistencia (para toasts en el dashboard). */
+let ultimoEventoAsistencia = null;
 
 app.use(express.json());
 app.use((req, res, next) => {
@@ -52,11 +63,24 @@ db.connect(err => {
 });
 
 function asegurarEsquemaUsuarios() {
-  db.query('ALTER TABLE usuarios ADD COLUMN documento VARCHAR(30) NULL', (err) => {
+  db.query('ALTER TABLE usuarios ADD COLUMN documento VARCHAR(12) NULL', (err) => {
     if (err && err.code !== 'ER_DUP_FIELDNAME') {
       console.warn('Aviso migracion documento:', err.message);
     }
-    cargarColumnasUsuarios();
+    db.query('ALTER TABLE usuarios MODIFY COLUMN documento VARCHAR(12) NULL', (errM) => {
+      if (errM && errM.code !== 'ER_BAD_FIELD_ERROR') {
+        console.warn('Aviso MODIFY documento:', errM.message);
+      }
+      db.query(
+        'ALTER TABLE asistencias ADD COLUMN nombre_registro VARCHAR(255) NULL',
+        (err2) => {
+          if (err2 && err2.code !== 'ER_DUP_FIELDNAME') {
+            console.warn('Aviso migracion nombre_registro asistencias:', err2.message);
+          }
+          cargarColumnasUsuarios();
+        }
+      );
+    });
   });
 }
 
@@ -72,7 +96,68 @@ function cargarColumnasUsuarios() {
       documento: names.includes('documento')
     };
     console.log('Columnas usuarios detectadas:', columnasUsuarios);
+    cargarColumnasAsistencias();
   });
+}
+
+function cargarColumnasAsistencias() {
+  db.query('SHOW COLUMNS FROM asistencias', (err, cols) => {
+    if (err) {
+      console.error('No se pudieron leer columnas de asistencias:', err.message);
+      return;
+    }
+    const names = cols.map((c) => c.Field);
+    columnasAsistencias = {
+      nombreRegistro: names.includes('nombre_registro')
+    };
+    console.log('Columnas asistencias detectadas:', columnasAsistencias);
+    backfillNombreRegistroVacios();
+  });
+}
+
+function expresionNombreAsistenciaSql() {
+  if (columnasAsistencias.nombreRegistro) {
+    return `CASE WHEN TRIM(COALESCE(a.nombre_registro, '')) <> '' THEN TRIM(a.nombre_registro) ELSE '(sin nombre archivado)' END`;
+  }
+  return `COALESCE(u.nombre, '(sin usuario registrado)')`;
+}
+
+function backfillNombreRegistroVacios() {
+  if (!columnasAsistencias.nombreRegistro) {
+    return;
+  }
+  db.query(
+    `UPDATE asistencias a
+     INNER JOIN usuarios u ON u.id_rfid = a.id_rfid
+     SET a.nombre_registro = u.nombre
+     WHERE (a.nombre_registro IS NULL OR TRIM(a.nombre_registro) = '')`,
+    (err, result) => {
+      if (err) {
+        console.warn('Backfill nombre_registro:', err.message);
+        return;
+      }
+      if (result.affectedRows > 0) {
+        console.log(
+          `Backfill nombre_registro: ${result.affectedRows} filas (usuario aun matriculado con ese UID).`
+        );
+      }
+    }
+  );
+}
+
+function congelarNombresAsistenciasAntesDeBorrarUsuario(uid, callback) {
+  if (!columnasAsistencias.nombreRegistro) {
+    return callback(null);
+  }
+  db.query(
+    `UPDATE asistencias a
+     INNER JOIN usuarios u ON u.id_rfid = a.id_rfid
+     SET a.nombre_registro = u.nombre
+     WHERE a.id_rfid = ?
+       AND (a.nombre_registro IS NULL OR TRIM(a.nombre_registro) = '')`,
+    [uid],
+    callback
+  );
 }
 
 function camposSelectUsuarios() {
@@ -91,31 +176,97 @@ function activarModo(modo) {
   modoRfid = modo;
   modoActivadoAt = new Date().toISOString();
   limpiarCapturaUid();
+  if (modo !== 'asistencia') {
+    ultimoEventoAsistencia = null;
+  }
 }
 
 app.get('/', (_req, res) => {
   res.json({ ok: true, service: 'RFID backend activo' });
 });
 
-app.get('/asistencias', (_req, res) => {
-  const query = `
-    SELECT
-      a.id,
-      a.id_rfid,
-      u.nombre,
-      a.fecha,
-      a.hora
+app.get('/asistencias', (req, res) => {
+  const page = Math.max(1, parseInt(String(req.query.page ?? '1'), 10) || 1);
+  let pageSize = parseInt(String(req.query.pageSize ?? '20'), 10) || 20;
+  pageSize = Math.min(100, Math.max(1, pageSize));
+
+  const nombreFiltro = (req.query.nombre ?? '').toString().trim();
+  const fechaFiltro = (req.query.fecha ?? '').toString().trim().slice(0, 10);
+
+  const nombreExpr = expresionNombreAsistenciaSql();
+  const paramsWhere = [];
+  let whereSql = 'WHERE 1=1';
+  if (nombreFiltro) {
+    whereSql += ` AND (${nombreExpr}) LIKE ?`;
+    paramsWhere.push(`%${nombreFiltro}%`);
+  }
+  if (fechaFiltro) {
+    whereSql += ' AND a.fecha = ?';
+    paramsWhere.push(fechaFiltro);
+  }
+
+  const fromSql = `
     FROM asistencias a
-    INNER JOIN usuarios u ON u.id_rfid = a.id_rfid
-    ORDER BY a.fecha DESC, a.hora DESC, a.id DESC
+    LEFT JOIN usuarios u ON u.id_rfid = a.id_rfid
+    ${whereSql}
   `;
 
-  db.query(query, (err, rows) => {
+  const countSql = `SELECT COUNT(*) AS total ${fromSql}`;
+  const listSql = `
+    SELECT a.id, a.id_rfid, ${nombreExpr} AS nombre, a.fecha, a.hora
+    ${fromSql}
+    ORDER BY a.fecha DESC, a.hora DESC, a.id DESC
+    LIMIT ? OFFSET ?
+  `;
+
+  db.query(countSql, paramsWhere, (err, countRows) => {
     if (err) {
-      console.error('Error /asistencias:', err);
+      console.error('Error /asistencias (conteo):', err);
       return res.status(500).json({ message: 'Error al obtener asistencias' });
     }
-    return res.json(rows);
+    const total = Number(countRows[0]?.total ?? 0);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const pageClamped = Math.min(page, totalPages);
+    const offset = (pageClamped - 1) * pageSize;
+    db.query(listSql, [...paramsWhere, pageSize, offset], (err2, rows) => {
+      if (err2) {
+        console.error('Error /asistencias:', err2);
+        return res.status(500).json({ message: 'Error al obtener asistencias' });
+      }
+      return res.json({
+        items: rows,
+        total,
+        page: pageClamped,
+        pageSize,
+        totalPages
+      });
+    });
+  });
+});
+
+app.get('/asistencias/dashboard-resumen', (_req, res) => {
+  const hoy = new Date().toISOString().split('T')[0];
+  const nombreExpr = expresionNombreAsistenciaSql();
+  db.query('SELECT COUNT(*) AS c FROM asistencias WHERE fecha = ?', [hoy], (e1, r1) => {
+    if (e1) {
+      console.error('Error /asistencias/dashboard-resumen (conteo):', e1);
+      return res.status(500).json({ message: 'Error al leer metricas' });
+    }
+    const totalHoy = Number(r1[0]?.c ?? 0);
+    const sqlUltimas = `
+      SELECT a.id, a.id_rfid, ${nombreExpr} AS nombre, a.fecha, a.hora
+      FROM asistencias a
+      LEFT JOIN usuarios u ON u.id_rfid = a.id_rfid
+      ORDER BY a.fecha DESC, a.hora DESC, a.id DESC
+      LIMIT 15
+    `;
+    db.query(sqlUltimas, (e2, ultimas) => {
+      if (e2) {
+        console.error('Error /asistencias/dashboard-resumen:', e2);
+        return res.status(500).json({ message: 'Error al leer ultimas asistencias' });
+      }
+      return res.json({ totalHoy, ultimas });
+    });
   });
 });
 
@@ -159,9 +310,21 @@ app.post('/usuarios', (req, res) => {
     return res.status(400).json({ message: 'id_rfid, nombre y documento son obligatorios' });
   }
 
+  if (!UID_HEX_API.test(uid)) {
+    return res.status(400).json({
+      message: 'UID invalido: debe ser hexadecimal del lector RFID (no se acepta texto manual arbitrario)'
+    });
+  }
+
+  if (!DOCUMENTO_SOLO_DIGITOS.test(doc)) {
+    return res.status(400).json({
+      message: 'Documento invalido: solo numeros, entre 5 y 12 digitos'
+    });
+  }
+
   if (!columnasUsuarios.documento) {
     return res.status(500).json({
-      message: 'La columna documento no existe. Ejecute: ALTER TABLE usuarios ADD COLUMN documento VARCHAR(30) NULL;'
+      message: 'La columna documento no existe. Ejecute: ALTER TABLE usuarios ADD COLUMN documento VARCHAR(12) NULL;'
     });
   }
 
@@ -187,15 +350,29 @@ app.delete('/usuarios/:id', (req, res) => {
     return res.status(400).json({ message: 'UID invalido' });
   }
 
-  db.query('DELETE FROM usuarios WHERE id_rfid = ?', [uid], (err, result) => {
+  congelarNombresAsistenciasAntesDeBorrarUsuario(uid, (snapErr) => {
+    if (snapErr) {
+      console.error('Error congelando nombres en asistencias:', snapErr);
+      return res.status(500).json({ message: 'Error al preservar nombres en el historial de asistencias' });
+    }
+
+    db.query('DELETE FROM usuarios WHERE id_rfid = ?', [uid], (err, result) => {
     if (err) {
       console.error('Error /usuarios DELETE:', err);
+      if (err.errno === 1451 || err.code === 'ER_ROW_IS_REFERENCED_2') {
+        return res.status(409).json({
+          message:
+            'MySQL impide borrar el usuario porque una clave foranea borra o bloquea asistencias. ' +
+            'Elimine la FK en cascada o use ON DELETE RESTRICT: ver comentarios en sql_migracion_usuarios.sql'
+        });
+      }
       return res.status(500).json({ message: 'Error al eliminar usuario' });
     }
     if (result.affectedRows === 0) {
       return res.status(404).json({ message: 'Usuario no encontrado' });
     }
     return res.status(204).send();
+    });
   });
 });
 
@@ -214,6 +391,17 @@ app.get('/rfid/ultimo-uid', (_req, res) => {
   });
 });
 
+app.get('/rfid/ultimo-evento-asistencia', (_req, res) => {
+  if (!ultimoEventoAsistencia) {
+    return res.json({ evento: null });
+  }
+  const ageMs = Date.now() - new Date(ultimoEventoAsistencia.at).getTime();
+  if (Number.isNaN(ageMs) || ageMs > 45_000) {
+    return res.json({ evento: null });
+  }
+  return res.json({ evento: ultimoEventoAsistencia });
+});
+
 app.post('/rfid/modo', (req, res) => {
   const { modo } = req.body ?? {};
   const modosValidos = ['asistencia', 'registro', 'eliminacion'];
@@ -230,54 +418,101 @@ app.post('/rfid/limpiar-captura', (_req, res) => {
   return res.json({ ok: true });
 });
 
-function upsertUsuario(uid, name, doc, res) {
-  db.query('SELECT id_rfid FROM usuarios WHERE id_rfid = ?', [uid], (findErr, rows) => {
-    if (findErr) {
-      console.error('Error buscando usuario por UID:', findErr);
-      return res.status(500).json({ message: 'Error al validar usuario existente' });
-    }
-
-    if (rows.length > 0) {
-      db.query(
-        'UPDATE usuarios SET nombre = ?, documento = ? WHERE id_rfid = ?',
-        [name, doc, uid],
-        (updateErr) => {
-          if (updateErr) {
-            console.error('Error actualizando usuario:', updateErr);
-            return res.status(500).json({ message: 'Error al actualizar usuario' });
-          }
-          return res.status(200).json({ id_rfid: uid, nombre: name, documento: doc });
-        }
-      );
-      return;
-    }
-
-    db.query(
-      'INSERT INTO usuarios (id_rfid, nombre, documento) VALUES (?, ?, ?)',
-      [uid, name, doc],
-      (insertErr) => {
-        if (insertErr) {
-          if (insertErr.code === 'ER_DUP_ENTRY') {
-            return res.status(409).json({ message: 'Ese UID o documento ya esta registrado' });
-          }
-          console.error('Error creando usuario:', insertErr);
-          return res.status(500).json({ message: 'Error al crear usuario' });
-        }
-        return res.status(201).json({ id_rfid: uid, nombre: name, documento: doc });
-      }
-    );
-  });
+function registrarEventoAsistencia(payload) {
+  ultimoEventoAsistencia = {
+    at: new Date().toISOString(),
+    uid: payload.uid,
+    ok: payload.ok,
+    nombre: payload.nombre,
+    mensaje: payload.mensaje
+  };
 }
 
-const port = new SerialPort({
-  path: SERIAL_PORT,
-  baudRate: SERIAL_BAUD_RATE
-});
+function upsertUsuario(uid, name, doc, res) {
+  db.query(
+    `INSERT INTO usuarios (id_rfid, nombre, documento) VALUES (?, ?, ?)
+     ON DUPLICATE KEY UPDATE nombre = VALUES(nombre), documento = VALUES(documento)`,
+    [uid, name, doc],
+    (err, result) => {
+      if (err) {
+        if (err.code === 'ER_DUP_ENTRY') {
+          return res.status(409).json({
+            message:
+              'Conflicto al guardar: el documento podria estar ya asignado a otro usuario, o hay un indice unico en la base de datos.'
+          });
+        }
+        console.error('Error upsert usuario:', err);
+        return res.status(500).json({ message: 'Error al guardar usuario' });
+      }
+      const insertado = result.affectedRows === 1;
+      const statusCode = insertado ? 201 : 200;
+      return res.status(statusCode).json({ id_rfid: uid, nombre: name, documento: doc });
+    }
+  );
+}
 
-const parser = port.pipe(new ReadlineParser({ delimiter: '\r\n' }));
 let ultimoUID = null;
 
-parser.on('data', (data) => {
+function insertarAsistencia(uid, fecha, hora, nombreRegistro) {
+  if (columnasAsistencias.nombreRegistro) {
+    db.query(
+      'INSERT INTO asistencias (id_rfid, fecha, hora, nombre_registro) VALUES (?, ?, ?, ?)',
+      [uid, fecha, hora, nombreRegistro],
+      (insertErr) => {
+        if (insertErr) {
+          console.error(insertErr);
+          registrarEventoAsistencia({
+            ok: false,
+            uid,
+            mensaje: 'No se pudo guardar la asistencia en la base de datos.'
+          });
+        } else {
+          registrarEventoAsistencia({ ok: true, uid, nombre: nombreRegistro });
+          console.log(`Asistencia registrada para ${nombreRegistro}`);
+        }
+      }
+    );
+    return;
+  }
+  db.query(
+    'INSERT INTO asistencias (id_rfid, fecha, hora) VALUES (?, ?, ?)',
+    [uid, fecha, hora],
+    (insertErr) => {
+      if (insertErr) {
+        console.error(insertErr);
+        registrarEventoAsistencia({
+          ok: false,
+          uid,
+          mensaje: 'No se pudo guardar la asistencia en la base de datos.'
+        });
+      } else {
+        registrarEventoAsistencia({ ok: true, uid, nombre: nombreRegistro });
+        console.log(`Asistencia registrada para ${nombreRegistro}`);
+      }
+    }
+  );
+}
+
+function iniciarPuertoSerial() {
+  const port = new SerialPort({
+    path: SERIAL_PORT,
+    baudRate: SERIAL_BAUD_RATE
+  });
+
+  port.on('error', (err) => {
+    console.error(`Error puerto serial (${SERIAL_PORT}):`, err.message);
+    console.error(
+      'Cierra otras instancias de node main.js o el Monitor Serial del Arduino IDE.'
+    );
+  });
+
+  port.on('open', () => {
+    console.log(`Puerto serial conectado: ${SERIAL_PORT}`);
+  });
+
+  const parser = port.pipe(new ReadlineParser({ delimiter: '\r\n' }));
+
+  parser.on('data', (data) => {
   console.log('Dato recibido:', data);
 
   if (!data.includes('UID:')) {
@@ -299,7 +534,7 @@ parser.on('data', (data) => {
   ultimoUID = uid;
   setTimeout(() => {
     ultimoUID = null;
-  }, 3000);
+  }, DEBOUNCE_LECTURA_MS);
 
   console.log('UID limpio:', uid);
 
@@ -322,24 +557,21 @@ parser.on('data', (data) => {
       const fecha = now.toISOString().split('T')[0];
       const hora = now.toTimeString().split(' ')[0];
 
-      db.query(
-        'INSERT INTO asistencias (id_rfid, fecha, hora) VALUES (?, ?, ?)',
-        [uid, fecha, hora],
-        (insertErr) => {
-          if (insertErr) {
-            console.error(insertErr);
-          } else {
-            console.log(`Asistencia registrada para ${usuario.nombre}`);
-          }
-        }
-      );
+      insertarAsistencia(uid, fecha, hora, usuario.nombre);
     } else {
       console.log('Usuario NO registrado');
+      registrarEventoAsistencia({
+        ok: false,
+        uid,
+        mensaje: 'Esa tarjeta no esta registrada en el sistema. No se registro asistencia.'
+      });
     }
   });
-});
+  });
+}
 
 activarModo('asistencia');
+iniciarPuertoSerial();
 
 app.listen(API_PORT, () => {
   console.log(`API HTTP escuchando en http://localhost:${API_PORT}`);
